@@ -6,12 +6,12 @@ Only when explicitly asked, go further.
 We will be using AmiBlitz 3.14 as our programming language, using our own AmiBlitz Bridge extension in VS Code.
 AmiBlitz allows for optimizations through inline assembler, which will be very helpful in performance critical situations.
 
-# Project: worldgame + reusable engine
+# Project: ami-voxelengine (demo program + reusable engine)
 
 The game idea is still open. First goal: isometric voxel terrain from a heightmap on an AGA lowres 256 colour screen (320 x 256, 8 planes), in a square view; sprites/bobs will be mixed in later.
 
 ## Layout
-- `worldgame.ab3` - main program (game). F6 builds it from any file (`.vscode/settings.json` sets `amiblitz.mainFile`).
+- `ami-voxelengine.ab3` - main program (engine demo, later the game). F6 builds it from any file (`.vscode/settings.json` sets `amiblitz.mainFile`).
 - `engine/` - reusable includes, one topic per file, every function prefixed with its module name:
   - `eng_display.ab3` (`Display_*`) AGA display, double buffering, palette copy, IFF screenshot
   - `eng_c2p.ab3` (`C2P_Rect`) chunky to planar, asm; the only code that knows about bitplanes
@@ -40,6 +40,6 @@ The game idea is still open. First goal: isometric voxel terrain from a heightma
 
 ## Testing
 Only one client can talk to the Bridge agent at a time. Ask before building through `tools/amibridge.py` while the user may be building or running from VS Code.
-`worldgame <frames> <file> [<x> <y>]` quits after `<frames>` frames and saves the screen as IFF. With the agent running:
-`python3 tools/amibridge.py run worldgame.ab3 --args "100 build/shot.iff 64 64"` then
+`ami-voxelengine <frames> <file> [<x> <y>]` quits after `<frames>` frames and saves the screen as IFF. With the agent running:
+`python3 tools/amibridge.py run ami-voxelengine.ab3 --args "100 build/shot.iff 64 64"` then
 `python3 tools/amibridge.py iff2png build/shot.iff shot.png --scale 3`.

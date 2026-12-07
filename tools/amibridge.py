@@ -5,11 +5,11 @@ Talks to the same AmiBridge.rexx agent as the VS Code extension (Amiberry
 serial port over TCP), so the agent must be running on the Amiga, and the
 VS Code extension must not be busy at the same time.
 
-    python3 tools/amibridge.py build worldgame.ab3
-    python3 tools/amibridge.py run worldgame.ab3 --args "100 build/shot.iff"
+    python3 tools/amibridge.py build ami-voxelengine.ab3
+    python3 tools/amibridge.py run ami-voxelengine.ab3 --args "100 build/shot.iff"
     python3 tools/amibridge.py iff2png build/shot.iff shot.png [--scale 3]
 
-The run arguments above make worldgame quit after 100 frames and save a
+The run arguments above make ami-voxelengine quit after 100 frames and save a
 screenshot, which iff2png turns into a PNG (to check the picture without
 looking at the emulator).
 """
