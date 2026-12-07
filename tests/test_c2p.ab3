@@ -1,0 +1,145 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "test_c2p"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 0
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 0
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 0
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 1
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; test_c2p.ab3 - engine test: display + chunky buffer + c2p
+;
+;  Fills a 192 x 192 chunky view with a known pattern and shows it.
+;  colour(x, y) = (x + 3 * y) AND 255, palette = colour ramp.
+;
+;  Left mouse button or ESC exits.
+;  CLI: test_c2p <frames> <file>  quits after <frames> frames and
+;  saves the screen as IFF to <file> (automated test).
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+XINCLUDE "/engine/eng_display.ab3"
+XINCLUDE "/engine/eng_chunky.ab3"
+
+#VIEW_X = 64
+#VIEW_Y = 32
+#VIEW_W = 192
+#VIEW_H = 192
+
+autoquit = 0 : shotfile$ = ""
+If NumPars >= 1 Then autoquit = Val(Par$(1))
+If NumPars >= 2 Then shotfile$ = Par$(2)
+
+Display_Init{320, 256, 8}
+If Chunky_Init{#VIEW_W, #VIEW_H} = 0
+  NPrint "Not enough memory for the chunky buffer"
+  End
+EndIf
+
+; colour ramp: red up, green down, blue in waves
+For n = 0 To 255
+  Display_SetRGB{n, n, 255 - n, (n * 4) AND 255}
+Next
+Display_SetRGB{0, 0, 0, 0}
+
+; test pattern
+For y = 0 To #VIEW_H - 1
+  For x = 0 To #VIEW_W - 1
+    Poke.b chunky\adr + y * #VIEW_W + x, (x + 3 * y) AND 255
+  Next
+Next
+
+Display_Open{}
+Display_ShowPalette{}
+
+frames = 0
+
+Repeat
+  Chunky_Show{Display_BackBitMap{}, #VIEW_X, #VIEW_Y}
+  Display_Flip{}
+  frames + 1
+Until (Joyb(0) AND 1) OR (autoquit > 0 AND frames >= autoquit)
+
+; one more conversion, so the back buffer holds the picture too
+Chunky_Show{Display_BackBitMap{}, #VIEW_X, #VIEW_Y}
+
+Display_Close{}
+If shotfile$ <> ""
+  If Display_SaveIFF{shotfile$} Then NPrint "saved ", shotfile$
+EndIf
+Chunky_Free{}
+NPrint "frames: ", frames
+End

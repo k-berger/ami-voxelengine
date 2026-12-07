@@ -1,0 +1,228 @@
+; ---------------------------------------------------------------
+; eng_worldgen.ab3 - the generated world
+;
+;  The world is 65536 x 65536 cells and wraps around at the edges.
+;  Nothing of it is stored: World_Height works out the height at
+;  any position, always the same for the same seed. The terrain
+;  module (eng_terrainlod.ab3) asks for the cells around the camera
+;  only.
+;
+;  Positions are given in 1/256 cells ("x8"): cell x = x8 ASR 8.
+;  65536 cells * 256 = 2^24, so x8 AND $FFFFFF wraps the world.
+;
+;  Height = value noise:
+;    octave k has random values every 2^k cells (k = 9: every 512
+;    cells .. k = 2: every 4 cells), smoothly interpolated.
+;    The random value of a grid point is a hash of its position
+;    (a shuffled table worldPerm, set up by World_Seed): no random
+;    numbers have to be generated in order, any point can be
+;    asked for at any time.
+;    base   = octaves 9..5 (continents, hills), shaped by
+;             worldCurve (sea, flat lowland, steep mountains)
+;    detail = octaves 4..2, added stronger the higher the terrain
+;             (rough mountains, gentle lowland: worldRough)
+;
+;  Terrain types (World_Type), from height, slope and dryness:
+;    water  below #WORLD_SEA
+;    sand   beaches, and land where the dryness (another, very
+;           wide noise) is above #WORLD_DESERT
+;    stone  steep slopes, and high up
+;    snow   higher still (not on steep slopes)
+;    grass  everything else
+;  The borders between them are a little ragged (World_Jitter;
+;  for deserts a finer octave of the dryness).
+;
+;  Instead of the generated heights, a stored heightmap can be
+;  used (World_UseMap{1}): eng_heightmap's 128 x 128 map, repeated
+;  across the world. Types work the same way.
+;
+;  Usage:
+;    World_Seed{1234}              ; before asking for heights
+;    h = World_Height{x8, y8, 2}   ; 2 = all detail (see below)
+; ---------------------------------------------------------------
+XINCLUDE "eng_heightmap.ab3"
+
+#WORLD_SEA    = 72         ; heights below this are water
+#WORLD_LAND   = 10         ; more = more land, less sea
+#WORLD_SNOW   = 205        ; snow above this height
+#WORLD_ROCK   = 170        ; stone above this height
+#WORLD_CLIFF  = 16         ; stone where the slope is steeper
+                           ; (height steps per cell; #VOX_HUNITS = 1 cell)
+#WORLD_DESERT = 168        ; dryness above this: desert (0..255)
+
+; terrain types
+#TER_WATER = 0
+#TER_SAND  = 1
+#TER_GRASS = 2
+#TER_STONE = 3
+#TER_SNOW  = 4
+#TER_TYPES = 5
+
+Dim worldPerm.w(255)       ; 0..255 shuffled: the hash
+Dim worldSmooth.w(255)     ; fraction 0..255 -> smoothstep 0..256
+Dim worldCurve.w(255)      ; base noise 0..255 -> height
+Dim worldRough.w(255)      ; height -> strength of the detail (/64)
+worldMap.l = 0             ; 1 = use the stored heightmap
+
+; smoothstep f * f * (3 - 2f), scaled to 0..256
+For f.l = 0 To 255
+  worldSmooth(f) = (f * f * (768 - 2 * f) + 32768) / 65536
+Next
+
+; base noise -> height: about half the noise range is sea, land
+; rises slowly first, then steeply (t ^ 1.5)
+For n.l = 0 To 255
+  t.f = (n - 128 + #WORLD_LAND) / 72.0
+  If t < -1 Then t = -1
+  If t > 1 Then t = 1
+  If t < 0
+    worldCurve(n) = Int(#WORLD_SEA * (1 + t))
+  Else
+    worldCurve(n) = #WORLD_SEA + Int(140 * t * Sqr(t))
+  EndIf
+Next
+
+; detail: +-3 in the lowland, up to about +-25 on the peaks
+For n = 0 To 255
+  worldRough(n) = 12
+  If n > #WORLD_SEA Then worldRough(n) = 12 + ((n - #WORLD_SEA) * 48) / (255 - #WORLD_SEA)
+Next
+
+
+; Shuffle the hash table: a new world. Same seed = same world.
+Statement World_Seed{seed.l}
+  SHARED worldPerm()
+  Random_Seed{seed}
+  For i.l = 0 To 255
+    worldPerm(i) = i
+  Next
+  For i = 255 To 1 Step -1
+    j.l = Random_Int{i + 1}
+    t.l = worldPerm(i) : worldPerm(i) = worldPerm(j) : worldPerm(j) = t
+  Next
+End Statement
+
+World_Seed{1}
+
+
+; One octave of value noise at x8, y8: random values every 2^k
+; cells, smoothly interpolated. Result 0..255.
+; o makes octaves (or other noises) different from each other.
+Function.l World_Octave{x8.l, y8.l, k.l, o.l}
+  SHARED worldPerm(), worldSmooth()
+  ; grid points across the world: 65536 / 2^k, at most 256
+  ; (the hash repeats every 256 grid points)
+  wm.l = 255
+  If k > 8 Then wm = (1 LSL (16 - k)) - 1
+  sh.l = 8 + k
+  ix.l = x8 ASR sh
+  iy.l = y8 ASR sh
+  sx.l = worldSmooth((x8 ASR k) AND 255)
+  sy.l = worldSmooth((y8 ASR k) AND 255)
+
+  px0.l = worldPerm(ix AND wm)
+  px1.l = worldPerm((ix + 1) AND wm)
+  y0.l = (iy AND wm) + o
+  y1.l = ((iy + 1) AND wm) + o
+  a.l = worldPerm((px0 + y0) AND 255)
+  b.l = worldPerm((px1 + y0) AND 255)
+  c.l = worldPerm((px0 + y1) AND 255)
+  d.l = worldPerm((px1 + y1) AND 255)
+
+  top.l = a + (((b - a) * sx) ASR 8)
+  bot.l = c + (((d - c) * sx) ASR 8)
+  Function Return top + (((bot - top) * sy) ASR 8)
+End Function
+
+
+; 0 = generated heights, 1 = the stored heightmap (eng_heightmap)
+Statement World_UseMap{on.l}
+  SHARED worldMap
+  worldMap = on
+End Statement
+
+
+; Height 0..255 at x8, y8 (1/256 cells).
+; kmin: finest octave to use (2 = all). Coarse detail levels leave
+; out the octaves that are finer than their cells (they would only
+; flicker); those count as their average.
+Function.l World_Height{x8.l, y8.l, kmin.l}
+  SHARED worldMap, worldCurve(), worldRough(), hmapHeight()
+  x8 = x8 AND $FFFFFF
+  y8 = y8 AND $FFFFFF
+
+  If worldMap
+    ; the stored map, bilinear between its cells
+    ix.l = x8 ASR 8 : fx.l = x8 AND 255
+    iy.l = y8 ASR 8 : fy.l = y8 AND 255
+    a.l = hmapHeight(Heightmap_Index{ix, iy})
+    b.l = hmapHeight(Heightmap_Index{ix + 1, iy})
+    c.l = hmapHeight(Heightmap_Index{ix, iy + 1})
+    d.l = hmapHeight(Heightmap_Index{ix + 1, iy + 1})
+    top.l = a + (((b - a) * fx) ASR 8)
+    bot.l = c + (((d - c) * fx) ASR 8)
+    Function Return top + (((bot - top) * fy) ASR 8)
+  EndIf
+
+  ; base: octaves 9..5, weights 16, 8, 4, 2, 1
+  n.l = 0
+  w.l = 16
+  For k.l = 9 To 5 Step -1
+    n + w * World_Octave{x8, y8, k, k * 37}
+    w = w ASR 1
+  Next
+  h.l = worldCurve(n / 31)
+
+  ; detail: octaves 4..2, weights 4, 2, 1
+  n = 0
+  w = 4
+  For k = 4 To 2 Step -1
+    If k >= kmin
+      n + w * World_Octave{x8, y8, k, k * 37}
+    Else
+      n + w * 128
+    EndIf
+    w = w ASR 1
+  Next
+  h + ((n / 7 - 128) * worldRough(h)) / 64
+
+  If h < 0 Then h = 0
+  If h > 255 Then h = 255
+  Function Return h
+End Function
+
+
+; Dryness 0..255: very wide areas (hundreds of cells), with a
+; ragged edge from a finer octave (every 64 cells).
+Function.l World_Dryness{x8.l, y8.l}
+  x8 = x8 AND $FFFFFF
+  y8 = y8 AND $FFFFFF
+  n.l = 4 * World_Octave{x8, y8, 10, 101}
+  n + 2 * World_Octave{x8, y8, 9, 151}
+  n + World_Octave{x8, y8, 8, 211}
+  n + World_Octave{x8, y8, 6, 23}
+  Function Return n / 8
+End Function
+
+
+; -8..7, random per quarter cell: makes the borders between
+; terrain types ragged instead of following exact heights.
+Function.l World_Jitter{x8.l, y8.l}
+  SHARED worldPerm()
+  a.l = worldPerm((y8 ASR 6) AND 255)
+  Function Return (worldPerm(((x8 ASR 6) + a) AND 255) AND 15) - 8
+End Function
+
+
+; Terrain type (#TER_...) at x8, y8 with height h (0..255) and
+; slope (height steps per cell, the steepest direction).
+Function.l World_Type{x8.l, y8.l, h.l, slope.l}
+  If h < #WORLD_SEA Then Function Return #TER_WATER
+  j.l = World_Jitter{x8, y8}
+  If h < #WORLD_SEA + 3 + (j ASR 2) Then Function Return #TER_SAND
+  If slope > #WORLD_CLIFF Then Function Return #TER_STONE
+  If h > #WORLD_SNOW + 2 * j Then Function Return #TER_SNOW
+  If h > #WORLD_ROCK + 2 * j Then Function Return #TER_STONE
+  If World_Dryness{x8, y8} + (j ASR 2) > #WORLD_DESERT Then Function Return #TER_SAND
+  Function Return #TER_GRASS
+End Function

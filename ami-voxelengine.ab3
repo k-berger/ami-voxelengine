@@ -1,0 +1,254 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "worldgame"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 0
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 0
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 0
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 1
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; worldgame.ab3 - voxel terrain with a free camera (engine test)
+;
+;  AGA lowres, 256 colours. A square view shows the generated
+;  world (65536 x 65536 cells, eng_worldgen.ab3) as voxel terrain.
+;  The yellow cross marks the terrain in the centre of the view,
+;  placed with VoxIso_Project (the way bobs will be placed on the
+;  terrain later). LOD in the corner shows the detail level
+;  (2 = one cell per world cell, smaller = finer), TYPE the
+;  terrain under the cross.
+;
+;  Joystick / cursor keys  scroll
+;  Fire + left / right     rotate      (also Q / E)
+;  Fire + up / down        zoom        (also A / Z)
+;  W / S                   tilt (look down more / less)
+;  1                       back to classic isometric (45, 8, 30)
+;  R                       new world (next seed)
+;  M                       generated world / assets/heightmap.iff
+;                          (128 x 128, repeated)
+;  ESC / left mouse        quit
+;
+;  CLI (automated test):
+;    worldgame <frames> <file> [<x> <y> [<angle> <zoom> <pitch>]]
+;  starts at world cell x, y with that view, quits after <frames>
+;  frames and saves the screen as IFF to <file>.
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+XINCLUDE "engine/eng_display.ab3"
+XINCLUDE "engine/eng_input.ab3"
+XINCLUDE "engine/eng_chunky.ab3"
+XINCLUDE "engine/eng_worldgen.ab3"
+XINCLUDE "engine/eng_terrainlod.ab3"
+XINCLUDE "engine/eng_voxeliso.ab3"
+
+#VIEW_X    = 112              ; multiple of 16
+#VIEW_Y    = 24
+#VIEW_SIZE = 192              ; square view, multiple of 16
+#SCROLL    = 2                ; pixels per frame
+#TURN      = 2                ; degrees per frame
+
+; the cursor: a small cross in colour 3 (yellow)
+Statement DrawCursor{x.l, y.l}
+  For i.l = -3 To 3
+    Chunky_Plot{x + i, y, 3}
+    Chunky_Plot{x, y + i, 3}
+  Next
+End Statement
+
+zoomin.f = 1.03                ; zoom factor per frame (constants
+zoomout.f = 1 / zoomin         ; can only be whole numbers)
+
+Dim tername$(#TER_TYPES - 1)
+tername$(#TER_WATER) = "WATER" : tername$(#TER_SAND) = "SAND "
+tername$(#TER_GRASS) = "GRASS" : tername$(#TER_STONE) = "STONE"
+tername$(#TER_SNOW) = "SNOW "
+
+autoquit = 0 : shotfile$ = ""
+startx.f = -1 : starty.f = -1
+startangle.f = 45 : startzoom.f = 8 : startpitch.f = 30
+If NumPars >= 1 Then autoquit = Val(Par$(1))
+If NumPars >= 2 Then shotfile$ = Par$(2)
+If NumPars >= 4 Then startx = Val(Par$(3)) : starty = Val(Par$(4))
+If NumPars >= 7 Then startangle = Val(Par$(5)) : startzoom = Val(Par$(6)) : startpitch = Val(Par$(7))
+
+; --- setup (Amiga mode: memory and files) ----------------------
+Display_Init{320, 256, 8}
+If Chunky_Init{#VIEW_SIZE, #VIEW_SIZE} = 0 OR Lod_Init{} = 0
+  NPrint "Not enough memory"
+  End
+EndIf
+
+seed = 1
+World_Seed{seed}
+mapok = Heightmap_LoadIFF{"assets/heightmap.iff"}
+usemap = 0
+
+; no start position given: walk east from cell 1000, 1000 until
+; there is land
+If startx < 0
+  startx = 1000 : starty = 1000
+  n = 0
+  While World_Height{startx * 256, starty * 256, 2} < #WORLD_SEA + 8 AND n < 2000
+    startx + 16
+    n + 1
+  Wend
+EndIf
+
+Lod_SetPalette{}
+VoxIso_SetView{startangle, startzoom, startpitch}
+VoxIso_SetCamera{startx, starty}
+VoxIso_UpdateTerrain{}
+VoxIso_SetHeight{Lod_Height{vox\x, vox\y}}
+
+; --- game loop (Blitz mode) ------------------------------------
+Display_Open{}
+Input_Init{}
+
+frames = 0
+oldr = 0 : oldm = 0
+Repeat
+  Input_Update{}
+
+  If inp\fire
+    VoxIso_Rotate{inp\x * #TURN}
+    If inp\y < 0 Then VoxIso_ZoomBy{zoomin}
+    If inp\y > 0 Then VoxIso_ZoomBy{zoomout}
+  Else
+    VoxIso_Scroll{inp\x * #SCROLL, inp\y * #SCROLL}
+  EndIf
+  If Input_Key{#KEY_Q} Then VoxIso_Rotate{-#TURN}
+  If Input_Key{#KEY_E} Then VoxIso_Rotate{#TURN}
+  If Input_Key{#KEY_A} Then VoxIso_ZoomBy{zoomin}
+  If Input_Key{#KEY_Z} Then VoxIso_ZoomBy{zoomout}
+  If Input_Key{#KEY_W} Then VoxIso_Tilt{1}
+  If Input_Key{#KEY_S} Then VoxIso_Tilt{-1}
+  If Input_Key{#KEY_1} Then VoxIso_SetView{45, 8, 30}
+
+  ; R: new world, M: generated world / stored map
+  ; (only once per key press)
+  r = Input_Key{#KEY_R}
+  If r AND oldr = 0
+    seed + 1
+    World_Seed{seed}
+    Lod_Invalidate{}
+  EndIf
+  oldr = r
+  m = Input_Key{#KEY_M}
+  If m AND (oldm = 0) AND mapok
+    usemap = 1 - usemap
+    World_UseMap{usemap}
+    Lod_Invalidate{}
+  EndIf
+  oldm = m
+
+  VoxIso_Render{}
+
+  ; cursor on the terrain in the view centre; the camera height
+  ; follows the terrain there, smoothly
+  cx = VoxIso_CameraX{} : cy = VoxIso_CameraY{}
+  ground = Lod_Height{vox\x, vox\y}
+  VoxIso_SetHeight{vox\z + (ground - vox\z) / 8}
+  VoxIso_Project{vox\x, vox\y, ground}
+  DrawCursor{voxSX, voxSY}
+  Chunky_Show{Display_BackBitMap{}, #VIEW_X, #VIEW_Y}
+
+  Display_Text{1, 3, 1, "WORLDGAME"}
+  Display_Text{1, 5, 2, "X     " + Str$(cx) + "  "}
+  Display_Text{1, 6, 2, "Y     " + Str$(cy) + "  "}
+  Display_Text{1, 8, 2, "ANGLE " + Str$(Int(vox\angle)) + "  "}
+  Display_Text{1, 9, 2, "ZOOM  " + Str$(Int(vox\zoom)) + "  "}
+  Display_Text{1, 10, 2, "PITCH " + Str$(Int(vox\pitch)) + "  "}
+  Display_Text{1, 11, 2, "LOD   " + Str$(lodCur) + "  "}
+  Display_Text{1, 12, 2, "TYPE  " + tername$(Lod_Type{vox\x, vox\y})}
+  Display_Text{1, 14, 2, "FRAMES " + Str$(Display_FrameTime{}) + "  "}
+
+  Display_Flip{}
+  frames + 1
+Until inp\quit OR (autoquit > 0 AND frames >= autoquit)
+
+; --- end (Amiga mode) ------------------------------------------
+Display_Close{}
+If shotfile$ <> ""
+  ; the back buffer holds the frame before the last one: draw it again
+  VoxIso_Render{}
+  VoxIso_Project{vox\x, vox\y, ground}
+  DrawCursor{voxSX, voxSY}
+  Chunky_Show{Display_BackBitMap{}, #VIEW_X, #VIEW_Y}
+  Display_SaveIFF{shotfile$}
+EndIf
+Lod_Free{}
+Chunky_Free{}
+End

@@ -1,0 +1,72 @@
+; ---------------------------------------------------------------
+; eng_chunky.ab3 - chunky view buffer
+;
+;  A rectangle of one byte per pixel (colour 0..255) in fast ram.
+;  Renderers draw into it, Chunky_Show copies it to the screen.
+;
+;  Usage:
+;    Chunky_Init{192, 192}               ; Amiga mode, width multiple of 16
+;    ... draw into chunky\adr (chunky\width bytes per row) ...
+;    Chunky_Show{Display_BackBitMap{}, 16, 32}
+;    Chunky_Free{}                       ; Amiga mode, at the end
+; ---------------------------------------------------------------
+XINCLUDE "eng_c2p.ab3"
+
+NEWTYPE .chunky
+  adr.l                     ; address of the first pixel
+  width.w                   ; = bytes per row
+  height.w
+  size.l                    ; bytes
+End NEWTYPE
+
+DEFTYPE .chunky chunky
+
+
+; Allocate the buffer. Amiga mode. Returns -1 if it worked.
+Function.l Chunky_Init{width.l, height.l}
+  SHARED chunky
+  chunky\width = width
+  chunky\height = height
+  chunky\size = width * height
+  chunky\adr = AllocMem_(chunky\size, $10001)   ; MEMF_PUBLIC | MEMF_CLEAR
+  If chunky\adr = 0 Then Function Return 0
+  Function Return -1
+End Function
+
+
+Statement Chunky_Free{}
+  SHARED chunky
+  If chunky\adr Then FreeMem_ chunky\adr, chunky\size
+  chunky\adr = 0
+End Statement
+
+
+; Fill the whole buffer with one colour.
+Statement Chunky_Clear{colour.l}
+  SHARED chunky
+  c.l = colour AND $FF
+  c = c OR (c LSL 8)
+  c = c OR (c LSL 16)
+  adr.l = chunky\adr
+  last.l = adr + chunky\size
+  While adr < last
+    Poke.l adr, c
+    adr + 4
+  Wend
+End Statement
+
+
+; Convert the buffer into a bitmap at x, y (x multiple of 16).
+Statement Chunky_Show{bm.l, x.l, y.l}
+  SHARED chunky
+  C2P_Rect{bm, chunky\adr, x, y, chunky\width, chunky\height}
+End Statement
+
+
+; Set one pixel, ignored outside the buffer.
+Statement Chunky_Plot{x.l, y.l, colour.l}
+  SHARED chunky
+  If x >= 0 AND y >= 0 AND x < chunky\width AND y < chunky\height
+    Poke.b chunky\adr + y * chunky\width + x, colour
+  EndIf
+End Statement

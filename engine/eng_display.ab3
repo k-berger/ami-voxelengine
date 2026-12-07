@@ -1,0 +1,209 @@
+; ---------------------------------------------------------------
+; eng_display.ab3 - AGA display, double buffered (Blitz mode)
+;
+;  - one lowres AGA display (default 320 x 256, 8 planes = 256 colours)
+;  - two bitmaps: one is shown, the other one is drawn into
+;  - keeps its own copy of the palette (RGB 0..255 per colour),
+;    so it can be read back, faded or saved later
+;  - Display_SaveIFF writes the back buffer as an IFF ILBM
+;    (screenshots, also handy for automated tests)
+;
+;  Uses these Blitz objects:
+;    CopList #DISP_COPLIST, Palette #DISP_PALETTE,
+;    BitMap #DISP_BITMAP and #DISP_BITMAP + 1, File #DISP_FILE
+;
+;  Usage:
+;    Display_Init{320, 256, 8}     ; allocates everything (Amiga mode)
+;    Display_Open{}                ; switches to Blitz mode, shows the display
+;    Repeat
+;      ... draw into the back buffer ...
+;      Display_Flip{}              ; waits for the vblank, swaps buffers
+;    Until ...
+;    Display_Close{}               ; back to Amiga mode (files, exit)
+;
+;  About Blitz / Amiga mode:
+;    BLITZ and QAMIGA are compiler directives AND runtime commands.
+;    The compiler checks commands against the mode of the source
+;    lines above them. Display_Open{} contains BLITZ and
+;    Display_Close{} contains QAMIGA, so the statements between them
+;    in this file compile as Blitz mode code, and everything after
+;    this file compiles as Amiga mode code again.
+;    Engine statements that need Blitz mode go between the two.
+; ---------------------------------------------------------------
+
+#DISP_COPLIST = 0
+#DISP_PALETTE = 0
+#DISP_BITMAP  = 0           ; uses BitMap 0 and 1
+#DISP_FILE    = 0           ; file used by Display_SaveIFF
+#DISP_TOP     = 44          ; first visible PAL display line
+
+NEWTYPE .display
+  width.w
+  height.w
+  depth.w
+  colours.w
+  back.w                    ; buffer we draw into (0 or 1)
+End NEWTYPE
+
+DEFTYPE .display disp
+
+; our copy of the palette
+Dim dispR.w(255), dispG.w(255), dispB.w(255)
+
+; vertical blank counter, counts 50 times per second (PAL)
+dispVBlanks.l = 0
+dispLastFlip.l = 0
+dispFrameTime.l = 0
+
+SetInt 5
+  dispVBlanks + 1
+End SetInt
+
+
+; Allocate bitmaps, palette and copper list. Amiga mode.
+Statement Display_Init{width.l, height.l, depth.l}
+  SHARED disp
+  disp\width = width
+  disp\height = height
+  disp\depth = depth
+  disp\colours = 1 LSL depth
+  disp\back = 1
+
+  BitMap #DISP_BITMAP, width, height, depth
+  BitMap #DISP_BITMAP + 1, width, height, depth
+  Use BitMap #DISP_BITMAP : Cls
+  Use BitMap #DISP_BITMAP + 1 : Cls
+
+  InitPalette #DISP_PALETTE, disp\colours
+  InitCopList #DISP_COPLIST, #DISP_TOP, height, $10000 + depth, 8, disp\colours, 0
+End Statement
+
+
+; Vertical blanks the last frame took (1 = full 50 fps).
+Function.l Display_FrameTime{}
+  SHARED dispFrameTime
+  Function Return dispFrameTime
+End Function
+
+
+; Address of the back buffer's OS BitMap struct (for c2p).
+Function.l Display_BackBitMap{}
+  SHARED disp
+  Function Return Addr BitMap(#DISP_BITMAP + disp\back)
+End Function
+
+
+; Set one colour (r, g, b = 0..255). Becomes visible with
+; Display_ShowPalette{}.
+Statement Display_SetRGB{n.l, r.l, g.l, b.l}
+  SHARED dispR(), dispG(), dispB()
+  dispR(n) = r : dispG(n) = g : dispB(n) = b
+  AGAPalRGB #DISP_PALETTE, n, r, g, b
+End Statement
+
+
+Statement Display_ShowPalette{}
+  DisplayPalette #DISP_COPLIST, #DISP_PALETTE
+End Statement
+
+
+; Print text into the back buffer at a character position.
+Statement Display_Text{col.l, row.l, fg.l, text.s}
+  Colour fg, 0
+  Locate col, row
+  Print text
+End Statement
+
+
+; Save the back buffer as an uncompressed IFF ILBM. Amiga mode.
+; Returns -1 if it worked.
+Function.l Display_SaveIFF{file.s}
+  SHARED disp, dispR(), dispG(), dispB()
+  bm.l = Addr BitMap(#DISP_BITMAP + disp\back)
+  bpr.l = Peek.w(bm)                     ; bytes per row of one plane
+  depth.l = disp\depth
+  body.l = bpr * depth * disp\height
+  cmap.l = disp\colours * 3
+
+  If WriteFile(#DISP_FILE, file) = 0 Then Function Return 0
+
+  ; header: FORM, BMHD and CMAP chunk headers (big endian, like the Amiga)
+  hdr.l = AllocMem_(64, $10001)          ; MEMF_PUBLIC | MEMF_CLEAR
+  Poke.l hdr, $464F524D                  ; "FORM"
+  Poke.l hdr + 4, 4 + 28 + 8 + cmap + 8 + body
+  Poke.l hdr + 8, $494C424D              ; "ILBM"
+  Poke.l hdr + 12, $424D4844             ; "BMHD"
+  Poke.l hdr + 16, 20
+  Poke.w hdr + 20, disp\width
+  Poke.w hdr + 22, disp\height
+  ; x, y = 0
+  Poke.b hdr + 28, depth                 ; planes
+  ; masking, compression, pad, transparent colour = 0
+  Poke.b hdr + 34, 1                     ; x aspect
+  Poke.b hdr + 35, 1                     ; y aspect
+  Poke.w hdr + 36, disp\width            ; page size
+  Poke.w hdr + 38, disp\height
+  Poke.l hdr + 40, $434D4150             ; "CMAP"
+  Poke.l hdr + 44, cmap
+  WriteMem #DISP_FILE, hdr, 48
+
+  For n.l = 0 To disp\colours - 1
+    Poke.b hdr, dispR(n)
+    Poke.b hdr + 1, dispG(n)
+    Poke.b hdr + 2, dispB(n)
+    WriteMem #DISP_FILE, hdr, 3
+  Next
+
+  Poke.l hdr, $424F4459                  ; "BODY"
+  Poke.l hdr + 4, body
+  WriteMem #DISP_FILE, hdr, 8
+
+  ; interleaved: every row holds one line of each plane
+  For y.l = 0 To disp\height - 1
+    For p.l = 0 To depth - 1
+      WriteMem #DISP_FILE, Peek.l(bm + 8 + p * 4) + y * bpr, bpr
+    Next
+  Next
+
+  CloseFile #DISP_FILE
+  FreeMem_ hdr, 64
+  Function Return -1
+End Function
+
+
+; ===============================================================
+; Blitz mode part - everything up to Display_Close{}
+; ===============================================================
+
+; Switch to Blitz mode (the OS stops) and show the display.
+Statement Display_Open{}
+  SHARED disp
+  VWait 20                  ; let pending disk activity finish
+  BLITZ
+  CreateDisplay #DISP_COPLIST
+  DisplayPalette #DISP_COPLIST, #DISP_PALETTE
+  DisplayBitMap #DISP_COPLIST, #DISP_BITMAP + 1 - disp\back
+  Use BitMap #DISP_BITMAP + disp\back
+  BitMapOutput #DISP_BITMAP + disp\back
+End Statement
+
+
+; Wait for the vertical blank, show the buffer we just finished
+; and make the other one the new back buffer.
+Statement Display_Flip{}
+  SHARED disp, dispVBlanks, dispLastFlip, dispFrameTime
+  VWait
+  DisplayBitMap #DISP_COPLIST, #DISP_BITMAP + disp\back
+  disp\back = 1 - disp\back
+  Use BitMap #DISP_BITMAP + disp\back
+  BitMapOutput #DISP_BITMAP + disp\back
+  dispFrameTime = dispVBlanks - dispLastFlip
+  dispLastFlip = dispVBlanks
+End Statement
+
+
+; Back to Amiga mode (OS running again, e.g. for file access).
+; The display stays visible until the program ends.
+Statement Display_Close{}
+  QAMIGA
+End Statement

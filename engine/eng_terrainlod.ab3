@@ -1,0 +1,399 @@
+; ---------------------------------------------------------------
+; eng_terrainlod.ab3 - terrain around the camera: detail levels,
+;                      colours and palette
+;
+;  The world (eng_worldgen) is far too big to store. This module
+;  keeps only what the renderer needs: for every detail level a
+;  window of 128 x 128 cells around the camera (a "clipmap"):
+;
+;    level  cell size     window covers
+;      0    1/4 cell        32 cells      zoomed in: smooth
+;      1    1/2 cell        64 cells
+;      2    1 cell         128 cells      (#LOD_BASE)
+;      3    2 cells        256 cells
+;      4    4 cells        512 cells
+;      5    8 cells       1024 cells
+;      6   16 cells       2048 cells      zoomed far out
+;
+;  7 x 32 KB, whatever the size of the world.
+;
+;  A window wraps around itself: level cell X is stored in column
+;  X AND 127, so the renderer finds any cell with a shift and a
+;  mask. When the camera moves, only the columns / rows that come
+;  into view are worked out, over the old ones that left it.
+;  Only the level in use and its two neighbours are kept up to
+;  date; a level that was not in use is filled completely when it
+;  is needed again (a short pause while zooming).
+;
+;  Every cell is one word: high byte = drawn height (0..255,
+;  water is flat at #WORLD_SEA - 1), low byte = colour.
+;
+;  The renderer calls Lod_Select every frame with its sample
+;  spacing and how far from the camera it looks, then Lod_Update:
+;    - finer levels as long as a cell gets #LOD_SAMPLES or more
+;      samples
+;    - coarser as soon as samples would skip cells, or the view
+;      reaches further than the window
+;
+;  Colours: 64 bands x 4 shades, colour = band * 4 + shade.
+;    band 0 (colours 0..3) is free for the game: 0 black, 1 white,
+;    2 grey, 3 yellow. Bands 1..63 belong to the terrain types
+;    (water, sand, grass, stone, snow), each with its own range
+;    of bands from low to high (Lod_AddType).
+;    shade 0 = cliff sides (the renderer uses colour AND $FC),
+;    1..3 = top faces turned away from / towards the light.
+;    The light comes from -x on the map. On the finer levels the
+;    shades are dithered (2x2), so smooth slopes don't show bands.
+;
+;  Positions are 16.16 fixed point world cells (.l), as in the
+;  camera (eng_voxeliso): cell = x ASR 16. They wrap around with
+;  the world.
+;
+;  Usage:
+;    Lod_Init{}              ; Amiga mode, allocates the windows
+;    Lod_SetPalette{}        ; terrain colours
+;    Lod_Invalidate{}        ; after the world changed (new seed)
+;    h = Lod_Height{x, y}    ; drawn height at a position, as seen
+;    t = Lod_Type{x, y}      ; terrain type there (#TER_...)
+;    Lod_Free{}              ; Amiga mode, at the end
+; ---------------------------------------------------------------
+XINCLUDE "eng_worldgen.ab3"
+
+#LOD_LEVELS  = 7
+#LOD_BASE    = 2          ; level with 1 cell per world cell
+#LOD_FINEST  = 0          ; finest level used
+#LOD_SHIFT   = 7          ; window = 2^7 = 128 cells per side
+#LOD_SIZE    = 128
+#LOD_MASK    = #LOD_SIZE - 1
+#LOD_BYTES   = #LOD_SIZE * #LOD_SIZE * 2
+#LOD_REACH   = 61         ; the view may use this many cells around
+                          ; the camera (window half - margin)
+#LOD_SAMPLES = 2          ; finer level when a cell gets this many samples
+#LOD_SHADE   = 4          ; slope (height steps per cell) for the
+                          ; next lighter / darker shade
+
+Dim lodAdr.l(#LOD_LEVELS - 1)     ; memory of each window
+Dim lodCX.l(#LOD_LEVELS - 1)      ; level cell in the window centre
+Dim lodCY.l(#LOD_LEVELS - 1)
+Dim lodValid.w(#LOD_LEVELS - 1)   ; 0 = must be filled completely
+
+; 2x2 dither offsets (1/256 shade) for the finer levels
+Dim lodDither.w(3)
+lodDither(0) = -96 : lodDither(1) = 32 : lodDither(2) = 96 : lodDither(3) = -32
+
+; the level chosen by Lod_Select, ready for the renderer
+lodCur.l = #LOD_BASE      ; level number
+lodBase.l = 0             ; its memory
+lodMask.l = #LOD_MASK     ; window cells per side - 1
+lodPS.l = 16              ; 16.16 position ASR lodPS = level cell
+lodRS.l = #LOD_SHIFT + 1  ; row ASL lodRS = byte offset of the row
+lodOff.l = $8000          ; added to positions (16.16): half a cell,
+                          ; rounds to the nearest cell
+
+; terrain types -> colour bands (Lod_AddType below)
+Dim lodTFirst.w(#TER_TYPES - 1)   ; first band
+Dim lodTCount.w(#TER_TYPES - 1)   ; number of bands
+Dim lodTLow.w(#TER_TYPES - 1)     ; height of the first band
+Dim lodTHigh.w(#TER_TYPES - 1)    ; height of the last band
+Dim lodTR.w(#TER_TYPES * 2 - 1)   ; colour at low (2t), high (2t+1)
+Dim lodTG.w(#TER_TYPES * 2 - 1)
+Dim lodTB.w(#TER_TYPES * 2 - 1)
+
+
+; --- terrain types and their colours -----------------------------
+
+; Type t uses count bands from band first, spread over heights
+; low..high.
+Statement Lod_AddType{t.l, first.l, count.l, low.l, high.l}
+  SHARED lodTFirst(), lodTCount(), lodTLow(), lodTHigh()
+  lodTFirst(t) = first : lodTCount(t) = count
+  lodTLow(t) = low : lodTHigh(t) = high
+End Statement
+
+; Colour of type t at its lowest (hi = 0) or highest (hi = 1) band.
+Statement Lod_TypeRGB{t.l, hi.l, r.l, g.l, b.l}
+  SHARED lodTR(), lodTG(), lodTB()
+  lodTR(2 * t + hi) = r : lodTG(2 * t + hi) = g : lodTB(2 * t + hi) = b
+End Statement
+
+;            type        first count  low  high
+Lod_AddType{#TER_WATER,     1,   8,     0,   71}  ; by depth
+Lod_AddType{#TER_SAND,      9,  12,    72,  200}
+Lod_AddType{#TER_GRASS,    21,  20,    72,  200}
+Lod_AddType{#TER_STONE,    41,  12,   100,  255}
+Lod_AddType{#TER_SNOW,     53,  11,   170,  255}
+;                          low/high   r    g    b
+Lod_TypeRGB{#TER_WATER,  0,      10,  25,  80}   ; deep
+Lod_TypeRGB{#TER_WATER,  1,      50, 120, 190}   ; shallow
+Lod_TypeRGB{#TER_SAND,   0,     225, 205, 140}
+Lod_TypeRGB{#TER_SAND,   1,     190, 150,  95}
+Lod_TypeRGB{#TER_GRASS,  0,     120, 175,  65}
+Lod_TypeRGB{#TER_GRASS,  1,      45, 100,  40}
+Lod_TypeRGB{#TER_STONE,  0,     125, 110,  95}
+Lod_TypeRGB{#TER_STONE,  1,     165, 160, 155}
+Lod_TypeRGB{#TER_SNOW,   0,     215, 220, 235}
+Lod_TypeRGB{#TER_SNOW,   1,     255, 255, 255}
+
+
+; Band of type t at height h.
+Function.l Lod_Band{t.l, h.l}
+  SHARED lodTFirst(), lodTCount(), lodTLow(), lodTHigh()
+  i.l = ((h - lodTLow(t)) * lodTCount(t)) / (lodTHigh(t) - lodTLow(t) + 1)
+  If i < 0 Then i = 0
+  If i >= lodTCount(t) Then i = lodTCount(t) - 1
+  Function Return lodTFirst(t) + i
+End Function
+
+
+; Set all 256 colours (and show them).
+Statement Lod_SetPalette{}
+  SHARED lodTFirst(), lodTCount(), lodTR(), lodTG(), lodTB()
+  Dim mul.w(3)
+  mul(0) = 185 : mul(1) = 200 : mul(2) = 230 : mul(3) = 262  ; x / 230
+
+  Display_SetRGB{0, 0, 0, 0}
+  Display_SetRGB{1, 255, 255, 255}
+  Display_SetRGB{2, 150, 150, 150}
+  Display_SetRGB{3, 255, 220, 60}
+
+  For t.l = 0 To #TER_TYPES - 1
+    n.l = lodTCount(t)
+    For i.l = 0 To n - 1
+      ; from the low colour to the high colour
+      r.l = lodTR(2 * t) + ((lodTR(2 * t + 1) - lodTR(2 * t)) * i) / (n - 1)
+      g.l = lodTG(2 * t) + ((lodTG(2 * t + 1) - lodTG(2 * t)) * i) / (n - 1)
+      b.l = lodTB(2 * t) + ((lodTB(2 * t + 1) - lodTB(2 * t)) * i) / (n - 1)
+      band.l = lodTFirst(t) + i
+      For s.l = 0 To 3
+        rs.l = (r * mul(s)) / 230 : If rs > 255 Then rs = 255
+        gs.l = (g * mul(s)) / 230 : If gs > 255 Then gs = 255
+        bs.l = (b * mul(s)) / 230 : If bs > 255 Then bs = 255
+        Display_SetRGB{band * 4 + s, rs, gs, bs}
+      Next
+    Next
+  Next
+  Display_ShowPalette{}
+End Statement
+
+
+; --- choosing the level ------------------------------------------
+
+; Pick the level for a sample spacing (world cells per sample) and
+; a reach (how many world cells from the camera the view looks).
+Statement Lod_Select{spacing.f, reach.f}
+  SHARED lodAdr(), lodCur, lodBase, lodPS, lodOff
+  ; smallest cell size we want, in world cells
+  need.f = spacing * #LOD_SAMPLES
+  If need > 1 Then need = spacing
+
+  ; start at the finest level, go coarser while its cells are too
+  ; small or the window too small
+  l.l = #LOD_FINEST
+  cell.f = 1
+  k.l = #LOD_BASE - l
+  While k > 0
+    cell = cell / 2
+    k - 1
+  Wend
+  While (cell < need OR reach > cell * #LOD_REACH) AND l < #LOD_LEVELS - 1
+    l + 1
+    cell = cell * 2
+  Wend
+
+  lodCur = l
+  lodBase = lodAdr(l)
+  lodPS = 16 - #LOD_BASE + l
+  lodOff = 1 LSL (lodPS - 1)          ; half a cell of this level
+End Statement
+
+
+; Allocate all windows. Amiga mode. Returns -1 if it worked.
+Function.l Lod_Init{}
+  SHARED lodAdr(), lodValid()
+  For l.l = 0 To #LOD_LEVELS - 1
+    lodAdr(l) = AllocMem_(#LOD_BYTES, $10001)    ; MEMF_PUBLIC | MEMF_CLEAR
+    If lodAdr(l) = 0 Then Function Return 0
+    lodValid(l) = 0
+  Next
+  Lod_Select{1, 1}
+  Function Return -1
+End Function
+
+
+Statement Lod_Free{}
+  SHARED lodAdr()
+  For l.l = 0 To #LOD_LEVELS - 1
+    If lodAdr(l) Then FreeMem_ lodAdr(l), #LOD_BYTES
+    lodAdr(l) = 0
+  Next
+End Statement
+
+
+; The world changed: fill all windows again when they are needed.
+Statement Lod_Invalidate{}
+  SHARED lodValid()
+  For l.l = 0 To #LOD_LEVELS - 1
+    lodValid(l) = 0
+  Next
+End Statement
+
+
+; Drawn height (0..255) at position x, y (16.16 world cells), in
+; the level chosen last: exactly what is on screen.
+Function.l Lod_Height{x.l, y.l}
+  SHARED lodBase, lodPS, lodRS, lodOff
+  px.l = (x + lodOff) ASR lodPS
+  py.l = (y + lodOff) ASR lodPS
+  v.l = Peek.w(lodBase + ((py AND #LOD_MASK) LSL lodRS) + ((px AND #LOD_MASK) LSL 1))
+  Function Return (v LSR 8) AND 255
+End Function
+
+
+; Terrain type (#TER_...) at position x, y, from the colour drawn
+; there.
+Function.l Lod_Type{x.l, y.l}
+  SHARED lodBase, lodPS, lodRS, lodOff, lodTFirst(), lodTCount()
+  px.l = (x + lodOff) ASR lodPS
+  py.l = (y + lodOff) ASR lodPS
+  v.l = Peek.w(lodBase + ((py AND #LOD_MASK) LSL lodRS) + ((px AND #LOD_MASK) LSL 1))
+  band.l = (v AND 255) LSR 2
+  For t.l = 0 To #TER_TYPES - 1
+    If band >= lodTFirst(t) AND band < lodTFirst(t) + lodTCount(t) Then Function Return t
+  Next
+  Function Return #TER_WATER
+End Function
+
+
+; --- filling the windows -------------------------------------------
+; A rectangle of nx x ny level cells from level cell x0, y0 is
+; filled in two passes: Lod_Fill works out the heights (colour 0
+; = not done yet), Lod_Shade the colours, which need the cells to
+; the left and above as well.
+
+Statement Lod_Fill{l.l, x0.l, y0.l, nx.l, ny.l}
+  SHARED lodAdr()
+  adr.l = lodAdr(l)
+  cs.l = 8 - #LOD_BASE + l             ; level cell -> 1/256 world cells
+  kmin.l = l - #LOD_BASE + 1           ; finest octave worth using
+  If kmin < 2 Then kmin = 2
+  For j.l = 0 To ny - 1
+    y.l = y0 + j
+    row.l = adr + ((y AND #LOD_MASK) LSL (#LOD_SHIFT + 1))
+    y8.l = y LSL cs
+    For i.l = 0 To nx - 1
+      x.l = x0 + i
+      h.l = World_Height{x LSL cs, y8, kmin}
+      Poke.w row + ((x AND #LOD_MASK) LSL 1), h LSL 8
+    Next
+  Next
+End Statement
+
+
+Statement Lod_Shade{l.l, x0.l, y0.l, nx.l, ny.l}
+  SHARED lodAdr(), lodDither()
+  adr.l = lodAdr(l)
+  cs.l = 8 - #LOD_BASE + l
+  k.l = #LOD_BASE - l                  ; > 0: finer than a world cell
+  For j.l = 0 To ny - 1
+    y.l = y0 + j
+    row.l = adr + ((y AND #LOD_MASK) LSL (#LOD_SHIFT + 1))
+    rowup.l = adr + (((y - 1) AND #LOD_MASK) LSL (#LOD_SHIFT + 1))
+    For i.l = 0 To nx - 1
+      x.l = x0 + i
+      p.l = row + ((x AND #LOD_MASK) LSL 1)
+      v.l = Peek.w(p)
+      h.l = (v LSR 8) AND 255
+
+      If h < #WORLD_SEA
+        ; water: colour by depth, then flat. Done only once
+        ; (afterwards the depth is gone).
+        If (v AND 255) = 0
+          Poke.w p, ((#WORLD_SEA - 1) LSL 8) + Lod_Band{#TER_WATER, h} * 4 + 2
+        EndIf
+      Else
+        ; slope towards the light (-x, and a bit -y)
+        hl.l = Peek.b(row + (((x - 1) AND #LOD_MASK) LSL 1)) AND 255
+        hu.l = Peek.b(rowup + ((x AND #LOD_MASK) LSL 1)) AND 255
+        dl.l = h - hl
+        du.l = h - hu
+        diff.l = 2 * dl + du
+        steep.l = Abs(dl)
+        If Abs(du) > steep Then steep = Abs(du)
+        ; per world cell, so all levels look alike
+        If k > 0
+          diff = diff LSL k
+          steep = steep LSL k
+        Else
+          diff = diff ASR (-k)
+          steep = steep ASR (-k)
+        EndIf
+        d.l = 0
+        If k > 0 Then d = lodDither((x AND 1) + (y AND 1) * 2)
+        shade.l = 2 + ((diff * 128 / #LOD_SHADE + 128 + d) ASR 8)
+        If shade < 1 Then shade = 1
+        If shade > 3 Then shade = 3
+
+        t.l = World_Type{x LSL cs, y LSL cs, h, steep}
+        Poke.b p + 1, Lod_Band{t, h} * 4 + shade
+      EndIf
+    Next
+  Next
+End Statement
+
+
+; Move the window of level l so that its centre is at position
+; x, y (16.16): fill what came into view.
+Statement Lod_Centre{l.l, x.l, y.l}
+  SHARED lodCX(), lodCY(), lodValid()
+  ps.l = 16 - #LOD_BASE + l
+  half.l = #LOD_SIZE / 2
+  ncx.l = (x + (1 LSL (ps - 1))) ASR ps
+  ncy.l = (y + (1 LSL (ps - 1))) ASR ps
+
+  ; moved by dx, dy level cells (the world wraps: keep the
+  ; difference in the range of a level coordinate)
+  dx.l = ((ncx - lodCX(l)) LSL ps) ASR ps
+  dy.l = ((ncy - lodCY(l)) LSL ps) ASR ps
+  If lodValid(l) = 0 OR Abs(dx) >= #LOD_SIZE OR Abs(dy) >= #LOD_SIZE
+    Lod_Fill{l, ncx - half, ncy - half, #LOD_SIZE, #LOD_SIZE}
+    Lod_Shade{l, ncx - half, ncy - half, #LOD_SIZE, #LOD_SIZE}
+    lodCX(l) = ncx : lodCY(l) = ncy
+    lodValid(l) = 1
+    Statement Return
+  EndIf
+
+  ocx.l = lodCX(l)
+  ocy.l = lodCY(l)
+  ; new columns (all rows of the old position)
+  If dx > 0
+    Lod_Fill{l, ocx + half, ocy - half, dx, #LOD_SIZE}
+    Lod_Shade{l, ocx + half, ocy - half, dx, #LOD_SIZE}
+  EndIf
+  If dx < 0
+    Lod_Fill{l, ncx - half, ocy - half, -dx, #LOD_SIZE}
+    ; one column more: the old left edge has a new left neighbour
+    Lod_Shade{l, ncx - half, ocy - half, 1 - dx, #LOD_SIZE}
+  EndIf
+  ; new rows (all columns of the new position)
+  If dy > 0
+    Lod_Fill{l, ncx - half, ocy + half, #LOD_SIZE, dy}
+    Lod_Shade{l, ncx - half, ocy + half, #LOD_SIZE, dy}
+  EndIf
+  If dy < 0
+    Lod_Fill{l, ncx - half, ncy - half, #LOD_SIZE, -dy}
+    Lod_Shade{l, ncx - half, ncy - half, #LOD_SIZE, 1 - dy}
+  EndIf
+  lodCX(l) = ncx : lodCY(l) = ncy
+End Statement
+
+
+; Keep the level in use and its neighbours centred on x, y
+; (16.16). The renderer calls this after Lod_Select.
+Statement Lod_Update{x.l, y.l}
+  SHARED lodCur
+  For l.l = lodCur - 1 To lodCur + 1
+    If l >= #LOD_FINEST AND l < #LOD_LEVELS
+      Lod_Centre{l, x, y}
+    EndIf
+  Next
+End Statement

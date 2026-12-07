@@ -1,0 +1,112 @@
+; ---------------------------------------------------------------
+; eng_c2p.ab3 - chunky to planar conversion
+;
+;  Converts a rectangle of chunky pixels (one byte per pixel,
+;  colour 0..255) into the bitplanes of an 8 plane bitmap.
+;
+;  This is the only place in the engine that knows about
+;  bitplanes, so it can be swapped for a faster routine later
+;  (or an RTG version) without touching anything else.
+;
+;  How it works (simple, not the fastest):
+;   - 16 chunky pixels become one word in each of the 8 planes
+;   - first pass: bits 0..3 of the 16 pixels are shifted into
+;     d1..d4 (planes 0..3) with LSR + ROXL, then written
+;   - second pass: the same 16 pixels again for bits 4..7
+;
+;  Limits: x and width must be multiples of 16, 8 planes,
+;  the chunky buffer is exactly width bytes per row.
+; ---------------------------------------------------------------
+
+; bm     = address of the OS BitMap struct (Addr BitMap(n))
+; chunky = address of the chunky pixels
+; x, y   = destination in the bitmap (x multiple of 16)
+; w, h   = size in pixels (w multiple of 16)
+;
+; Blitz passes statement parameters in d0..d5.
+; a4-a6 belong to Blitz and are left alone; d2-d7/a2-a3 are saved.
+Statement C2P_Rect{bm.l, chunky.l, x.l, y.l, w.l, h.l}
+  ; d0 = bitmap, d1 = chunky, d2 = x, d3 = y, d4 = width, d5 = height
+  MOVEM.l d2-d7/a2-a3,-(a7)
+  MOVEA.l d0,a2               ; a2 = BitMap struct (planes at offset 8)
+  MOVEA.l d1,a0               ; a0 = chunky source
+
+  MOVEQ #0,d6
+  MOVE.w (a2),d6              ; d6 = bytes per row of one plane
+  MULU d6,d3                  ; d3 = y * bytes per row
+  LSR.l #3,d2                 ; d2 = x / 8
+  ADD.l d2,d3
+  MOVEA.l d3,a1               ; a1 = offset of the current word in every plane
+
+  LSR.l #4,d4                 ; d4 = words per row
+  MOVE.l d4,d0
+  ADD.l d0,d0                 ; bytes per row of the rectangle
+  SUB.l d0,d6                 ; d6 = plane modulo (to the next row)
+  MOVE.l d6,-(a7)             ; 4(a7) = plane modulo
+  MOVE.l d4,-(a7)             ; 0(a7) = words per row
+
+  MOVE.l d5,d7
+  SUBQ.l #1,d7                ; d7 = row counter
+
+c2p_row:
+  MOVE.l (a7),d6
+  SUBQ.l #1,d6                ; d6 = word counter
+
+c2p_word:
+  ; --- planes 0..3: bits 0..3 of 16 pixels ---
+  MOVEQ #15,d5
+c2p_lo:
+  MOVE.b (a0)+,d0
+  LSR.b #1,d0
+  ROXL.w #1,d1                ; bit 0 -> plane 0
+  LSR.b #1,d0
+  ROXL.w #1,d2                ; bit 1 -> plane 1
+  LSR.b #1,d0
+  ROXL.w #1,d3                ; bit 2 -> plane 2
+  LSR.b #1,d0
+  ROXL.w #1,d4                ; bit 3 -> plane 3
+  DBRA d5,c2p_lo
+
+  MOVEA.l 8(a2),a3
+  MOVE.w d1,0(a3,a1.l)
+  MOVEA.l 12(a2),a3
+  MOVE.w d2,0(a3,a1.l)
+  MOVEA.l 16(a2),a3
+  MOVE.w d3,0(a3,a1.l)
+  MOVEA.l 20(a2),a3
+  MOVE.w d4,0(a3,a1.l)
+
+  ; --- planes 4..7: the same 16 pixels, bits 4..7 ---
+  LEA -16(a0),a0
+  MOVEQ #15,d5
+c2p_hi:
+  MOVE.b (a0)+,d0
+  LSR.b #5,d0
+  ROXL.w #1,d1                ; bit 4 -> plane 4
+  LSR.b #1,d0
+  ROXL.w #1,d2                ; bit 5 -> plane 5
+  LSR.b #1,d0
+  ROXL.w #1,d3                ; bit 6 -> plane 6
+  LSR.b #1,d0
+  ROXL.w #1,d4                ; bit 7 -> plane 7
+  DBRA d5,c2p_hi
+
+  MOVEA.l 24(a2),a3
+  MOVE.w d1,0(a3,a1.l)
+  MOVEA.l 28(a2),a3
+  MOVE.w d2,0(a3,a1.l)
+  MOVEA.l 32(a2),a3
+  MOVE.w d3,0(a3,a1.l)
+  MOVEA.l 36(a2),a3
+  MOVE.w d4,0(a3,a1.l)
+
+  ADDQ.l #2,a1                ; next word
+  DBRA d6,c2p_word
+
+  ADDA.l 4(a7),a1             ; next row
+  DBRA d7,c2p_row
+
+  ADDQ.l #8,a7
+  MOVEM.l (a7)+,d2-d7/a2-a3
+  AsmExit
+End Statement

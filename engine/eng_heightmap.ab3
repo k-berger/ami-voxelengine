@@ -1,0 +1,126 @@
+; ---------------------------------------------------------------
+; eng_heightmap.ab3 - terrain height data
+;
+;  A square map of #HMAP_SIZE x #HMAP_SIZE cells, each with a
+;  height of 0..255. The map wraps around at the edges.
+;
+;  Maps can be drawn as images: Heightmap_LoadIFF reads an IFF
+;  picture of exactly #HMAP_SIZE x #HMAP_SIZE pixels and uses the
+;  colour index of each pixel as its height (paint with a grey
+;  ramp palette: colour 0 = lowest, colour 255 = highest).
+;
+;  Heightmap_Generate makes random terrain (fractal value noise),
+;  which also wraps around seamlessly.
+;
+;  Cells are stored row by row: index = y * #HMAP_SIZE + x,
+;  or use Heightmap_Index{x, y}, which also wraps.
+; ---------------------------------------------------------------
+XINCLUDE "eng_random.ab3"
+
+#HMAP_SHIFT = 7                   ; 2^7 = 128
+#HMAP_SIZE  = 128
+#HMAP_MASK  = #HMAP_SIZE - 1
+#HMAP_CELLS = #HMAP_SIZE * #HMAP_SIZE
+
+#HMAP_BITMAP = 2                  ; temporary BitMap used while loading
+
+Dim hmapHeight.w(#HMAP_CELLS - 1)
+
+; work arrays of Heightmap_Generate
+Dim hmapNoise.f(#HMAP_CELLS - 1)
+Dim hmapLattice.f(#HMAP_SIZE, #HMAP_SIZE)
+
+
+Function.l Heightmap_Index{x.l, y.l}
+  Function Return ((y AND #HMAP_MASK) LSL #HMAP_SHIFT) + (x AND #HMAP_MASK)
+End Function
+
+
+Function.l Heightmap_Get{x.l, y.l}
+  SHARED hmapHeight()
+  Function Return hmapHeight(((y AND #HMAP_MASK) LSL #HMAP_SHIFT) + (x AND #HMAP_MASK))
+End Function
+
+
+Statement Heightmap_Set{x.l, y.l, h.l}
+  SHARED hmapHeight()
+  hmapHeight(((y AND #HMAP_MASK) LSL #HMAP_SHIFT) + (x AND #HMAP_MASK)) = h
+End Statement
+
+
+; Load heights from an IFF picture. Amiga mode.
+; Returns -1 if it worked, 0 if the file is missing.
+Function.l Heightmap_LoadIFF{file.s}
+  SHARED hmapHeight()
+  If Exists(file) = 0 Then Function Return 0
+  BitMap #HMAP_BITMAP, #HMAP_SIZE, #HMAP_SIZE, 8
+  LoadBitMap #HMAP_BITMAP, file
+  Use BitMap #HMAP_BITMAP
+  For y.l = 0 To #HMAP_SIZE - 1
+    For x.l = 0 To #HMAP_SIZE - 1
+      hmapHeight((y LSL #HMAP_SHIFT) + x) = Point(x, y)
+    Next
+  Next
+  Free BitMap #HMAP_BITMAP
+  Function Return -1
+End Function
+
+
+; Random terrain: 5 octaves of value noise.
+;  Octave o uses a grid of 4 * 2^o random values across the map,
+;  smoothly interpolated, with half the strength of the octave
+;  before. Same seed = same map.
+Statement Heightmap_Generate{seed.l}
+  SHARED hmapHeight(), hmapNoise(), hmapLattice()
+  Random_Seed{seed}
+
+  For i.l = 0 To #HMAP_CELLS - 1
+    hmapNoise(i) = 0
+  Next
+
+  amp.f = 1.0
+  grid.l = 4
+  For o.l = 0 To 4
+    For j.l = 0 To grid - 1
+      For i = 0 To grid - 1
+        hmapLattice(i, j) = Random_Float{}
+      Next
+    Next
+
+    cell.f = #HMAP_SIZE / grid    ; map cells per grid step
+    For y.l = 0 To #HMAP_SIZE - 1
+      gy.f = y / cell
+      iy.l = Int(gy)
+      fy.f = gy - iy
+      fy = fy * fy * (3 - 2 * fy)            ; smoothstep
+      y0.l = iy AND (grid - 1)
+      y1.l = (iy + 1) AND (grid - 1)
+      For x.l = 0 To #HMAP_SIZE - 1
+        gx.f = x / cell
+        ix.l = Int(gx)
+        fx.f = gx - ix
+        fx = fx * fx * (3 - 2 * fx)
+        x0.l = ix AND (grid - 1)
+        x1.l = (ix + 1) AND (grid - 1)
+        top.f = hmapLattice(x0, y0) + (hmapLattice(x1, y0) - hmapLattice(x0, y0)) * fx
+        bot.f = hmapLattice(x0, y1) + (hmapLattice(x1, y1) - hmapLattice(x0, y1)) * fx
+        i = (y LSL #HMAP_SHIFT) + x
+        hmapNoise(i) = hmapNoise(i) + amp * (top + (bot - top) * fy)
+      Next
+    Next
+
+    amp = amp * 0.5
+    grid = grid * 2
+  Next
+
+  ; scale to 0..255
+  lo.f = hmapNoise(0) : hi.f = lo
+  For i = 1 To #HMAP_CELLS - 1
+    If hmapNoise(i) < lo Then lo = hmapNoise(i)
+    If hmapNoise(i) > hi Then hi = hmapNoise(i)
+  Next
+  scale.f = 255 / (hi - lo)
+  For i = 0 To #HMAP_CELLS - 1
+    hmapHeight(i) = Int((hmapNoise(i) - lo) * scale)
+  Next
+End Statement

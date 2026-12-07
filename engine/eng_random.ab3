@@ -1,0 +1,39 @@
+; ---------------------------------------------------------------
+; eng_random.ab3 - repeatable random numbers
+;
+;  A simple linear congruential generator: the same seed always
+;  gives the same numbers (same map for the same seed, on every
+;  machine).
+;
+;    Random_Seed{1234}
+;    n = Random_Int{6}           ; 0..5
+;    f.f = Random_Float{}        ; 0 <= f < 1
+; ---------------------------------------------------------------
+
+randomState.l = 1
+
+
+Statement Random_Seed{seed.l}
+  SHARED randomState
+  randomState = seed
+End Statement
+
+
+; 0..65535
+Function.l Random_Next{}
+  SHARED randomState
+  randomState = randomState * 1664525 + 1013904223
+  Function Return (randomState LSR 16) AND $FFFF
+End Function
+
+
+; 0..range-1 (range up to 65536)
+Function.l Random_Int{range.l}
+  Function Return (Random_Next{} * range) LSR 16
+End Function
+
+
+; 0 <= result < 1
+Function.f Random_Float{}
+  Function Return Random_Next{} / 65536.0
+End Function

@@ -1,0 +1,87 @@
+; ---------------------------------------------------------------
+; eng_input.ab3 - joystick, cursor keys and mouse buttons
+;
+;  Call Input_Update{} once per frame, then read the global inp:
+;    inp\x, inp\y      -1 / 0 / 1   (joystick port 2 or cursor keys)
+;    inp\fire          1 while fire (or space) is held
+;    inp\firehit       1 only in the frame fire was pressed
+;    inp\quit          1 while ESC or the left mouse button is held
+;
+;  Keyboard reading needs Blitz mode: call Input_Init{} after
+;  Display_Open{}.
+;
+;  Blitz mode section: BlitzKeys and RawStatus are only accepted
+;  by the compiler below a BLITZ directive. The two statements
+;  Input_BlitzSection and Input_BlitzSectionEnd are never called;
+;  they only hold the BLITZ / QAMIGA that switch the compiler's
+;  mode for the statements between them.
+; ---------------------------------------------------------------
+
+; raw key codes
+#KEY_ESC   = $45
+#KEY_SPACE = $40
+#KEY_UP    = $4C
+#KEY_DOWN  = $4D
+#KEY_RIGHT = $4E
+#KEY_LEFT  = $4F
+#KEY_Q = $10 : #KEY_W = $11 : #KEY_E = $12 : #KEY_R = $13 : #KEY_T = $14
+#KEY_Y = $15 : #KEY_U = $16 : #KEY_I = $17 : #KEY_O = $18 : #KEY_P = $19
+#KEY_A = $20 : #KEY_S = $21 : #KEY_D = $22 : #KEY_F = $23 : #KEY_G = $24
+#KEY_H = $25 : #KEY_J = $26 : #KEY_K = $27 : #KEY_L = $28
+#KEY_Z = $31 : #KEY_X = $32 : #KEY_C = $33 : #KEY_V = $34 : #KEY_B = $35
+#KEY_N = $36 : #KEY_M = $37
+#KEY_1 = $01 : #KEY_2 = $02 : #KEY_3 = $03 : #KEY_4 = $04
+
+NEWTYPE .input
+  x.w
+  y.w
+  fire.w
+  firehit.w
+  quit.w
+  oldfire.w
+End NEWTYPE
+
+DEFTYPE .input inp
+
+
+; --- Blitz mode section ----------------------------------------
+Statement Input_BlitzSection{}
+  BLITZ                     ; compiler directive only, never called
+End Statement
+
+
+Statement Input_Init{}
+  BlitzKeys On
+End Statement
+
+
+Statement Input_Update{}
+  SHARED inp
+  inp\x = Joyx(1)
+  inp\y = Joyy(1)
+  If RawStatus(#KEY_LEFT)  Then inp\x = -1
+  If RawStatus(#KEY_RIGHT) Then inp\x = 1
+  If RawStatus(#KEY_UP)    Then inp\y = -1
+  If RawStatus(#KEY_DOWN)  Then inp\y = 1
+
+  inp\oldfire = inp\fire
+  inp\fire = 0
+  If Joyb(1) <> 0 OR RawStatus(#KEY_SPACE) Then inp\fire = 1
+  inp\firehit = 0
+  If inp\fire = 1 AND inp\oldfire = 0 Then inp\firehit = 1
+
+  inp\quit = 0
+  If (Joyb(0) AND 1) <> 0 OR RawStatus(#KEY_ESC) Then inp\quit = 1
+End Statement
+
+
+; Test a single key by its raw key code (-1 = held).
+Function.l Input_Key{rawkey.l}
+  Function Return RawStatus(rawkey)
+End Function
+
+
+Statement Input_BlitzSectionEnd{}
+  QAMIGA                    ; compiler directive only, never called
+End Statement
+; --- end of Blitz mode section ---------------------------------

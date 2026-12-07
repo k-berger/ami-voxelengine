@@ -1,0 +1,322 @@
+; ---------------------------------------------------------------
+; eng_voxeliso.ab3 - voxel terrain renderer with a free camera
+;
+;  Draws the heightmap into the chunky buffer as seen by an
+;  orthographic camera (no perspective: parallel lines stay
+;  parallel, like classic isometric graphics).
+;  The camera can scroll, rotate, zoom and tilt.
+;
+;  Needs: eng_chunky.ab3 (draws into chunky),
+;         eng_terrainlod.ab3 (what to draw: heights, colours, levels)
+;
+;  Camera (global vox, set it with the VoxIso_ statements below)
+;    x, y    world position in the centre of the view: 16.16 fixed
+;            point cells (.l), so they wrap around with the world
+;            (65536 cells) and stay exact everywhere
+;    z       height (0..255) that appears in the centre of the view
+;    angle   rotation in degrees. 45 = classic isometric diamonds
+;    zoom    width of a map cell's diamond in pixels (seen at 45)
+;    pitch   degrees the camera looks down: 90 = straight down,
+;            30 = 2:1 isometric (diamonds twice as wide as high)
+;
+;  How it draws (front to back, no overdraw):
+;    The view is drawn in columns of 2 pixels. Each column walks
+;    up the screen one ground row at a time, starting below the
+;    view (high terrain there can reach up into it). Every row is
+;    one step on the map (the step depends on angle, zoom and
+;    pitch). For every row it looks up the map cell under that
+;    point and its top position on screen. If that is above
+;    everything drawn in this column so far, it draws the new part:
+;    the top row in the cell's top colour, the rows below in its
+;    (darker) side colour. The column is finished when it reaches
+;    the top of the view.
+;    VoxIso_UpdateView turns the camera into fixed point steps
+;    (16.16) once per frame, so the loops only use integers.
+;
+;  Detail level: every frame VoxIso_UpdateTerrain tells
+;    Lod_Select how far apart the samples are on the map and how
+;    far the view reaches, and Lod_Update fills in the terrain
+;    around the camera (see eng_terrainlod.ab3). Colours come
+;    from there too; the side colour of a cell is its colour
+;    AND $FC.
+;
+;  Usage (after Lod_Init / Lod_SetPalette):
+;    VoxIso_SetCamera{1000, 2000}      ; look at world cell 1000, 2000
+;    VoxIso_SetView{45, 8, 30}         ; angle, zoom, pitch
+;    VoxIso_Scroll{dx, dy}             ; move by screen pixels
+;    VoxIso_Rotate{2} / VoxIso_ZoomBy{1.05} / VoxIso_Tilt{1}
+;    VoxIso_UpdateTerrain{}            ; detail level + terrain around
+;                                      ; the camera (Render does it too)
+;    VoxIso_Render{}                   ; draw into the chunky buffer
+;    VoxIso_Project{x, y, h}           ; world (16.16) -> view: voxSX, voxSY
+; ---------------------------------------------------------------
+
+XINCLUDE "eng_terrainlod.ab3"
+
+#VOX_HUNITS  = 20                 ; height levels per map cell width:
+                                  ; 255 = a mountain ~13 cells high
+#VOX_ZOOMMIN = 1
+#VOX_ZOOMMAX = 64
+#VOX_PITCHMIN = 10
+#VOX_PITCHMAX = 90
+
+NEWTYPE .voxcam
+  x.l                             ; 16.16
+  y.l
+  z.f
+  angle.f
+  zoom.f
+  pitch.f
+End NEWTYPE
+
+DEFTYPE .voxcam vox
+vox\x = 0 : vox\y = 0 : vox\z = 96
+vox\angle = 45 : vox\zoom = 8 : vox\pitch = 30
+
+; view, derived from the camera by VoxIso_UpdateView
+voxCos.f = 0 : voxSin.f = 0     ; rotation
+voxScale.f = 0                  ; pixels per map cell (along screen x)
+voxSinP.f = 0                   ; ground rows are squashed by this
+voxRX.f = 0 : voxRY.f = 0       ; map step per pixel to the right
+voxDX.f = 0 : voxDY.f = 0       ; map step per ground row down
+voxSX.l = 0 : voxSY.l = 0       ; result of VoxIso_Project
+Dim voxHPix.w(255)              ; height -> pixels
+
+
+
+; Recalculate the view from the camera. The camera statements
+; call it; call it yourself after changing vox directly.
+Statement VoxIso_UpdateView{}
+  SHARED vox, voxCos, voxSin, voxScale, voxSinP, voxRX, voxRY, voxDX, voxDY, voxHPix()
+  If vox\zoom < #VOX_ZOOMMIN Then vox\zoom = #VOX_ZOOMMIN
+  If vox\zoom > #VOX_ZOOMMAX Then vox\zoom = #VOX_ZOOMMAX
+  If vox\pitch < #VOX_PITCHMIN Then vox\pitch = #VOX_PITCHMIN
+  If vox\pitch > #VOX_PITCHMAX Then vox\pitch = #VOX_PITCHMAX
+  While vox\angle < 0 : vox\angle + 360 : Wend
+  While vox\angle >= 360 : vox\angle - 360 : Wend
+
+  a.f = vox\angle * Pi / 180
+  p.f = vox\pitch * Pi / 180
+  voxCos = Cos(a)
+  voxSin = Sin(a)
+  voxSinP = Sin(p)
+  voxScale = vox\zoom / 1.414214     ; the diamond is a cell's diagonal
+
+  ; screen right = map direction ( cos, -sin)
+  ; screen down  = map direction ( sin,  cos), squashed by the pitch
+  voxRX = voxCos / voxScale
+  voxRY = -voxSin / voxScale
+  voxDX = voxSin / (voxScale * voxSinP)
+  voxDY = voxCos / (voxScale * voxSinP)
+
+  ; heights shrink when looking down steeply (cos of the pitch)
+  k.f = Cos(p) * voxScale / #VOX_HUNITS
+  For n.l = 0 To 255
+    t.f = n * k + 0.5
+    voxHPix(n) = Int(t)
+  Next
+End Statement
+
+VoxIso_UpdateView{}
+
+
+; Look at world position x, y (cells 0..65535, may have fractions).
+Statement VoxIso_SetCamera{x.f, y.f}
+  SHARED vox
+  ix.l = Int(x) : fx.f = (x - ix) * 65536
+  iy.l = Int(y) : fy.f = (y - iy) * 65536
+  vox\x = (ix LSL 16) + Int(fx)
+  vox\y = (iy LSL 16) + Int(fy)
+End Statement
+
+
+; angle and pitch in degrees, zoom = diamond width in pixels
+Statement VoxIso_SetView{angle.f, zoom.f, pitch.f}
+  SHARED vox
+  vox\angle = angle
+  vox\zoom = zoom
+  vox\pitch = pitch
+  VoxIso_UpdateView{}
+End Statement
+
+
+; Height (0..255) that appears in the centre of the view.
+Statement VoxIso_SetHeight{z.f}
+  SHARED vox
+  If z < 0 Then z = 0
+  If z > 255 Then z = 255
+  vox\z = z
+End Statement
+
+
+Statement VoxIso_Rotate{degrees.f}
+  SHARED vox
+  vox\angle + degrees
+  VoxIso_UpdateView{}
+End Statement
+
+
+Statement VoxIso_ZoomBy{factor.f}
+  SHARED vox
+  vox\zoom * factor
+  VoxIso_UpdateView{}
+End Statement
+
+
+Statement VoxIso_Tilt{degrees.f}
+  SHARED vox
+  vox\pitch + degrees
+  VoxIso_UpdateView{}
+End Statement
+
+
+; Move the view by dx, dy screen pixels (ground level).
+; The world wraps around by itself (16.16 overflows at 65536).
+Statement VoxIso_Scroll{dx.f, dy.f}
+  SHARED vox, voxRX, voxRY, voxDX, voxDY
+  t.f = (dx * voxRX + dy * voxDX) * 65536
+  vox\x + Int(t)
+  t = (dx * voxRY + dy * voxDY) * 65536
+  vox\y + Int(t)
+End Statement
+
+
+; World cell (0..65535) in the view centre.
+Function.l VoxIso_CameraX{}
+  SHARED vox
+  Function Return ((vox\x + $8000) LSR 16) AND $FFFF
+End Function
+
+Function.l VoxIso_CameraY{}
+  SHARED vox
+  Function Return ((vox\y + $8000) LSR 16) AND $FFFF
+End Function
+
+
+; Where a world position x, y (16.16) at height h (0..255) appears
+; in the view: result in voxSX, voxSY (pixels in the chunky buffer).
+; The difference to the camera wraps with the world, so the copy
+; nearest to the camera is used.
+Statement VoxIso_Project{x.l, y.l, h.l}
+  SHARED vox, chunky, voxCos, voxSin, voxScale, voxSinP, voxHPix(), voxSX, voxSY
+  rx.f = (x - vox\x) / 65536.0
+  ry.f = (y - vox\y) / 65536.0
+  sx.f = chunky\width / 2 + (rx * voxCos - ry * voxSin) * voxScale
+  sy.f = chunky\height / 2 + (rx * voxSin + ry * voxCos) * voxScale * voxSinP
+  voxSX = Int(sx)
+  voxSY = Int(sy) - voxHPix(h) + voxHPix(Int(vox\z))
+End Statement
+
+
+; Pick the detail level and fill in the terrain around the camera
+; (VoxIso_Render does this itself; call it before Lod_Height when
+; nothing was drawn yet).
+Statement VoxIso_UpdateTerrain{}
+  SHARED chunky, vox, voxRX, voxRY, voxDX, voxDY, voxScale, voxSinP, voxHPix()
+  w.l = chunky\width
+  h.l = chunky\height
+
+  ; samples are 2 pixels apart across, 1 ground row apart down
+  ; the screen
+  across.f = 2 / voxScale
+  down.f = 1 / (voxScale * voxSinP)
+  If down > across Then across = down
+
+  ; how far from the camera the renderer looks (world cells):
+  ; half the width across, and the ground rows below / above the
+  ; centre (see VoxIso_Render)
+  z.l = vox\z
+  lift.l = voxHPix(z)
+  rows.l = h / 2 + voxHPix(255) - lift
+  If h / 2 + lift > rows Then rows = h / 2 + lift
+  ex.f = (w / 2) * Abs(voxRX) + rows * Abs(voxDX)
+  ey.f = (w / 2) * Abs(voxRY) + rows * Abs(voxDY)
+  If ey > ex Then ex = ey
+
+  Lod_Select{across, ex + 1}
+  Lod_Update{vox\x, vox\y}
+End Statement
+
+
+; Draw the terrain into the whole chunky buffer.
+Statement VoxIso_Render{}
+  SHARED chunky, vox, voxRX, voxRY, voxDX, voxDY, voxHPix()
+  SHARED lodBase, lodMask, lodPS, lodRS, lodOff
+  w.l = chunky\width
+  h.l = chunky\height
+
+  VoxIso_UpdateTerrain{}
+  base.l = lodBase
+  mask.l = lodMask
+  ps.l = lodPS
+  rs.l = lodRS
+
+  ; the camera height sits in the view centre: everything is
+  ; moved down by its pixel height
+  z.l = vox\z
+  lift.l = voxHPix(z)
+
+  ; ground rows to walk: from below the view (high terrain there
+  ; still reaches up into it) to above it (low terrain there is
+  ; moved down by lift)
+  rfirst.l = h - 1 + voxHPix(255) - lift
+  rlast.l = -lift
+
+  ; world position of the first column (centre of pixels 0 and 1)
+  ; at ground row rfirst, 16.16 fixed point: the camera plus a
+  ; (small) offset. lodOff rounds to the nearest cell of the level.
+  t.f = (voxRX * (1 - w / 2) + voxDX * (rfirst - h / 2)) * 65536
+  colx.l = vox\x + lodOff + Int(t)
+  t = (voxRY * (1 - w / 2) + voxDY * (rfirst - h / 2)) * 65536
+  coly.l = vox\y + lodOff + Int(t)
+  t = voxRX * 2 * 65536 : cdx.l = t       ; per 2 pixel column
+  t = voxRY * 2 * 65536 : cdy.l = t
+  t = voxDX * 65536 : rdx.l = t           ; per ground row
+  t = voxDY * 65536 : rdy.l = t
+
+  coladr.l = chunky\adr
+  For c.l = 1 To w / 2
+    ymin.l = h                    ; everything from here down is drawn
+    r.l = rfirst
+    mx.l = colx
+    my.l = coly
+
+    While r >= rlast AND ymin > 0
+      ; one word per cell: height (high byte), colour (low byte)
+      v.l = Peek.w(base + (((my ASR ps) AND mask) LSL rs) + (((mx ASR ps) AND mask) LSL 1))
+      sy.l = r + lift - voxHPix((v LSR 8) AND 255)
+      If sy < ymin
+        If sy < 0 Then sy = 0
+        ; side colour from ymin - 1 up to sy + 1, top colour at sy
+        top.l = v AND $FF
+        side.l = top AND $FC
+        col.w = side OR (side LSL 8)
+        adr.l = coladr + ymin * w
+        y.l = ymin - 1
+        While y > sy
+          adr - w
+          Poke.w adr, col
+          y - 1
+        Wend
+        Poke.w adr - w, top OR (top LSL 8)
+        ymin = sy
+      EndIf
+      r - 1
+      mx - rdx
+      my - rdy
+    Wend
+
+    ; sky above the terrain
+    adr = coladr
+    y = 0
+    While y < ymin
+      Poke.w adr, 0
+      adr + w
+      y + 1
+    Wend
+
+    colx + cdx
+    coly + cdy
+    coladr + 2
+  Next
+End Statement
